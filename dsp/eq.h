@@ -8,6 +8,7 @@
 #include "dsp.h"
 #include "vol.h"
 #include "i2s.h"
+#include "pbe-dsp.h"
 
 // dsp audio buffers
 dspfx buf0[192];
@@ -40,7 +41,10 @@ biquad(eq_bq_18)
 //#define PASSTHRU_ENABLE
 
 #define EQ_ENABLE
-#define BASS_ENABLE
+// Phantom Bass replaces the original +18 dB @ 64 Hz boost (BASS_ENABLE), which
+// is kept as a fallback.
+#define PBE_ENABLE
+//#define BASS_ENABLE
 
 /*
  * -2: index source (v3.2)
@@ -60,6 +64,9 @@ biquad(eq_bq_18)
 #ifdef EQ_ENABLE
 #undef EQ_ENABLE
 #endif
+#ifdef PBE_ENABLE
+#undef PBE_ENABLE
+#endif
 #ifdef BASS_ENABLE
 #undef BASS_ENABLE
 #endif
@@ -69,6 +76,7 @@ int32_t current_vol_l = 0;
 int32_t current_vol_r = 0;
 #define VOL_STEP 300000
 
+#ifdef BASS_ENABLE
 dspfx limit[192]; // sample store
 int limit_index = 0;
 int32_t limit_vol = 0;
@@ -80,9 +88,95 @@ int64_t targ = 0;
 #define BASS_STEP_THRESHOLD ((dspfx)(0.05*(double)(1<<30))) // 1% (i dunno)
 #define BASS_STEP_DELAY_US 500*1000
 
+uint64_t bass_step_time = 0;
+#endif
+
 uint cur_alt = 1;
 
-uint64_t bass_step_time = 0;
+#ifdef PBE_ENABLE
+PbeDsp_t pbe_dsp;
+
+// Sent as-is over USB (vendor request 0x45), so tools/pbe_tune.py relies on
+// this layout. Not saved to flash: tuned values go in eq_default_config.h.
+typedef struct __attribute__((packed)) {
+    float speaker_cutoff_hz;
+    float bandpass_high_hz;
+    float gain_db;
+    uint8_t bypass; // for A/B against the unprocessed bass
+} pbe_params_t;
+
+pbe_params_t pbe_params = {
+    PBE_SPEAKER_CUTOFF_HZ, PBE_BANDPASS_HIGH_HZ, PBE_GAIN_DB, 0,
+};
+
+// The library's upsampling filter is already 1 dB down at 2 kHz.
+#define PBE_TUNE_CUTOFF_MIN_HZ 20.0f
+#define PBE_TUNE_CUTOFF_MAX_HZ 400.0f
+#define PBE_TUNE_HIGH_MAX_HZ   2000.0f
+#define PBE_TUNE_GAIN_MAX_DB   24.0f
+#endif
+
+// PBE coefficients depend on the sample rate; call again whenever it changes.
+static void dsp_init(uint32_t sample_rate_hz) {
+#ifdef PBE_ENABLE
+    PbeDsp_Init(&pbe_dsp, pbe_params.speaker_cutoff_hz, pbe_params.bandpass_high_hz,
+                pbe_params.gain_db, (float)sample_rate_hz);
+#else
+    (void)sample_rate_hz;
+#endif
+}
+
+#ifdef PBE_ENABLE
+// The library folds its gain into the bandpass's lowpass taps, which are Q4.28
+// and overflow at 8. A high cutoff, band top and gain together can push the
+// biggest one (b1) past that. The math below copies PbeDsp_SetGain and
+// biquad_set_lowpass (band-pass.c); keep it in step with them.
+static bool pbe_params_valid(const pbe_params_t *p) {
+    // Checks are negated so a NaN fails them too
+    if (!(p->speaker_cutoff_hz >= PBE_TUNE_CUTOFF_MIN_HZ &&
+          p->speaker_cutoff_hz <= PBE_TUNE_CUTOFF_MAX_HZ)) return false;
+    if (!(p->bandpass_high_hz > p->speaker_cutoff_hz &&
+          p->bandpass_high_hz <= PBE_TUNE_HIGH_MAX_HZ)) return false;
+    if (!(p->gain_db <= PBE_TUNE_GAIN_MAX_DB)) return false;
+    if (p->bypass > 1) return false;
+    if (p->gain_db <= PBE_GAIN_OFF_DB) return true; // muted zeroes the taps
+
+    float fs_d = pbe_dsp.sample_rate_hz / PBE_DECIMATION;
+    float gain = powf(10.0f, p->gain_db / 20.0f) * (float)M_PI * p->speaker_cutoff_hz /
+                 (2.0f * fs_d) * (float)(1 << PBE_INTEGRATOR_SHIFT);
+    float w0 = 2.0f * (float)M_PI * p->bandpass_high_hz / fs_d;
+    float alpha = sinf(w0) / (2.0f * 0.70710678f); // Butterworth Q
+    return gain * (1.0f - cosf(w0)) / (1.0f + alpha) < 7.99f;
+}
+
+// Keeps the filter state so retuning mid-song doesn't click. No locking needed:
+// the USB control callback runs from tud_task, in the same loop as eq_process.
+// Returns false, changing nothing, if the set is invalid.
+static bool pbe_set_params(const pbe_params_t *p) {
+    if (!pbe_params_valid(p)) return false;
+
+    bool leaving_bypass = pbe_params.bypass && !p->bypass;
+    bool retune = p->speaker_cutoff_hz != pbe_params.speaker_cutoff_hz ||
+                  p->bandpass_high_hz != pbe_params.bandpass_high_hz;
+    bool regain = p->gain_db != pbe_params.gain_db;
+    pbe_params = *p;
+
+    if (leaving_bypass) {
+        // The filter state went stale while bypassed
+        dsp_init((uint32_t)pbe_dsp.sample_rate_hz);
+        return true;
+    }
+    if (retune) {
+        // Each setter recomputes the gain taps from the other settings' current
+        // values, so a half-applied change could overflow them. Mute until done.
+        PbeDsp_SetGain(&pbe_dsp, PBE_GAIN_OFF_DB);
+        PbeDsp_SetSpeakerCutoff(&pbe_dsp, p->speaker_cutoff_hz);
+        PbeDsp_SetBandPassHighCutoff(&pbe_dsp, p->bandpass_high_hz);
+    }
+    if (retune || regain) PbeDsp_SetGain(&pbe_dsp, p->gain_db);
+    return true;
+}
+#endif
 
 /**
  * @brief Stores uint8_t data sent from USB in the i2s buffer.
@@ -94,7 +188,9 @@ uint64_t bass_step_time = 0;
  * @return false Failure (buffer full)
  */
 static void __not_in_flash_func(eq_process)(uint8_t* buffer, int sample, uint8_t resolution) {
+#ifdef BASS_ENABLE
     uint64_t now_time = time_us_64();
+#endif
 
     // NOTE: Internal DSP buffers are sized for max 96 stereo frames (192 samples).
     // Some hosts/stack paths can occasionally deliver larger OUT packets.
@@ -170,6 +266,13 @@ static void __not_in_flash_func(eq_process)(uint8_t* buffer, int sample, uint8_t
             }
         }
     }
+
+    // Before the EQ, so the harmonics get the same speaker correction as the
+    // rest. buf0 is already Q2.30, the library's format.
+#ifdef PBE_ENABLE
+    if (!pbe_params.bypass)
+        PbeDsp_ProcessBlock(&pbe_dsp, buf0, buf0, count);
+#endif
 
     // main filters
 #ifdef EQ_ENABLE
@@ -251,7 +354,7 @@ static void __not_in_flash_func(eq_process)(uint8_t* buffer, int sample, uint8_t
 #endif
 
     limit[limit_index] = fxabs(BASS_BUF[0]);
-    if (limit[limit_index]>0) 
+    if (limit[limit_index]>0)
         limit_index++;
     limit_index %= 192;
     limit[limit_index] = fxabs(BASS_BUF[1]);

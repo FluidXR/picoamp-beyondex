@@ -147,6 +147,9 @@ static void hid_diag_task(void);
 // Vendor control request: get/set channel swap
 #define BEYONDEX_USB_REQ_CHANNEL_SWAP 0x44
 
+// Vendor control request: get/set Phantom Bass tuning (pbe_params_t)
+#define BEYONDEX_USB_REQ_PBE_PARAMS 0x45
+
 //--------------------------------------------------------------------+
 // PERSISTENT SETTINGS (last sector of flash)
 //--------------------------------------------------------------------+
@@ -208,6 +211,8 @@ int main(void)
   i2s_mclk_init(current_sample_rate);
 
   settings_load();
+
+  dsp_init(current_sample_rate);
 
   // init device stack on configured roothub port
   tud_init(BOARD_TUD_RHPORT);
@@ -344,6 +349,7 @@ static bool tud_audio_clock_set_request(uint8_t rhport, audio_control_request_t 
     
     //サンプリングレート変更
     i2s_mclk_change_clock(current_sample_rate);
+    dsp_init(current_sample_rate);
 
     TU_LOG1("Clock set current freq: %" PRIu32 "\r\n", current_sample_rate);
 
@@ -686,6 +692,20 @@ void led_blinking_task(void)
 // Invoked when received a control request with VENDOR type.
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request)
 {
+#ifdef PBE_ENABLE
+  static pbe_params_t pbe_params_rx; // TinyUSB fills it after SETUP returns
+
+  // Has to come before the SETUP-only check below: the payload is only here
+  // once the DATA stage is done. Returning false stalls the status stage,
+  // which is how pbe_tune.py learns the set was rejected.
+  if (stage == CONTROL_STAGE_DATA &&
+      request->bRequest == BEYONDEX_USB_REQ_PBE_PARAMS &&
+      request->bmRequestType_bit.direction == TUSB_DIR_OUT)
+  {
+    return pbe_set_params(&pbe_params_rx);
+  }
+#endif
+
   if (stage != CONTROL_STAGE_SETUP) return true;
 
   if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_VENDOR) return false;
@@ -735,6 +755,19 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
           return tud_control_status(rhport, request);
         }
       }
+      return false;
+
+    // ---- Phantom Bass tuning (get / set, not persisted) ----
+    case BEYONDEX_USB_REQ_PBE_PARAMS:
+#ifdef PBE_ENABLE
+      if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE &&
+          request->wLength == sizeof(pbe_params_t))
+      {
+        if (request->bmRequestType_bit.direction == TUSB_DIR_IN)
+          return tud_control_xfer(rhport, request, &pbe_params, sizeof(pbe_params));
+        return tud_control_xfer(rhport, request, &pbe_params_rx, sizeof(pbe_params_rx));
+      }
+#endif
       return false;
 
     // ---- Audio diagnostics ----

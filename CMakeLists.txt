@@ -87,6 +87,12 @@ target_include_directories(beyondex_usb_speaker PRIVATE
 
 add_subdirectory(${CMAKE_SOURCE_DIR}/lib/pico-i2s-pio)
 
+# Phantom Bass, vendored from psychoacoustic-bass-enhancement
+set(BUILD_TESTING OFF) # its tests need Unity on the host
+add_subdirectory(${CMAKE_SOURCE_DIR}/lib/pbe-dsp)
+# Per-sample code goes in RAM like eq_process, away from XIP flash stalls
+target_compile_definitions(pbe-dsp PRIVATE PBE_RAM_SECTION_PREFIX=".time_critical.")
+
 # Add any user requested libraries
 target_link_libraries(beyondex_usb_speaker
         hardware_clocks
@@ -96,6 +102,7 @@ target_link_libraries(beyondex_usb_speaker
         tinyusb_device
         tinyusb_board
         pico-i2s-pio
+        pbe-dsp
         )
 
 # Hardware workarounds

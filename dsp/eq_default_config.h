@@ -13,6 +13,19 @@
 #define BASS_MUL floatfx(1./7.9) // Bass peak filter is 18dB > 8x
 #endif
 
+// Phantom Bass. Find new values with tools/pbe_tune.py.
+#ifndef PBE_SPEAKER_CUTOFF_HZ
+#define PBE_SPEAKER_CUTOFF_HZ 40.0f // lowest frequency the speaker can play; bass below it becomes harmonics
+#endif
+
+#ifndef PBE_BANDPASS_HIGH_HZ
+#define PBE_BANDPASS_HIGH_HZ 160.0f // top of the harmonics band
+#endif
+
+#ifndef PBE_GAIN_DB
+#define PBE_GAIN_DB 3.0f // harmonics level; -60 mutes them
+#endif
+
 #ifndef EQ_I_0
 #define EQ_I_0 1.0,0.0,0.0,0.0,0.0
 #endif

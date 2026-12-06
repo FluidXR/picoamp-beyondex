@@ -23,6 +23,7 @@ USB Audio (speaker) firmware for Raspberry Pi Pico / RP2040 that outputs **I2S w
 - **48 kHz** sample rate (current configuration)
 - **16/24/32-bit** USB audio samples (internally processed with limited dynamic range)
 - Simple EQ/DSP hooks in `dsp/`
+- **Phantom Bass**: bass enhancement for small speakers (`lib/pbe-dsp/`)
 
 ### Hardware
 
@@ -145,6 +146,38 @@ WebUSB updater), rebuild without the flag and re-flash.
 ### Tuning / DSP
 
 Filter configuration lives in `dsp/` and can be generated with tools like Room EQ Wizard (REW). Start by looking at the EQ headers in `dsp/`.
+
+#### Phantom Bass
+
+Phantom Bass replaces the bass the speaker can't play with harmonics, so you still hear it.
+It starts with the defaults in `dsp/eq_default_config.h`: 40 Hz cutoff, harmonics up to
+160 Hz, +3 dB gain.
+
+To tune it while music plays:
+
+```bash
+pip install pyusb
+python3 tools/pbe_tune.py -i
+```
+
+| Type    | To                                |
+| ------- | --------------------------------- |
+| `c 40`  | set the speaker cutoff (Hz)       |
+| `h 160` | set the top of the harmonics (Hz) |
+| `g 3`   | set the gain (dB)                 |
+| `b`     | turn bypass on/off, to compare    |
+| `p`     | print the values                  |
+| `q`     | quit                              |
+
+Use `+5` or `-5` to nudge the cutoff or band top. Changes are lost at power-off: to keep
+them, paste what `p` prints into `dsp/eq_default_config.h` and rebuild.
+
+On Linux, allow USB access once, then replug the speaker:
+
+```bash
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="cafe", ATTR{idProduct}=="4030|4034", TAG+="uaccess"' |
+  sudo tee /etc/udev/rules.d/70-beyondex.rules
+```
 
 ### TinyUSB version requirement
 

@@ -143,6 +143,18 @@ python3 tools/audio_diag_plot.py
 To go back to the normal firmware (and restore Windows BOOTSEL via the
 WebUSB updater), rebuild without the flag and re-flash.
 
+### Crash trace build (developer only)
+
+If the board hangs or crashes, this build reboots it and records why:
+
+```bash
+cmake -S . -B build-trace -G Ninja -DBEYONDEX_CRASH_TRACE=ON
+cmake --build build-trace
+```
+
+Flash `build-trace/beyondex_usb_speaker.uf2`, reproduce the problem, then run
+`python3 tools/crash_trace.py`. Don't ship this build.
+
 ### Tuning / DSP
 
 Filter configuration lives in `dsp/` and can be generated with tools like Room EQ Wizard (REW). Start by looking at the EQ headers in `dsp/`.

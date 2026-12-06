@@ -123,5 +123,15 @@ target_compile_definitions(slower_boot2 PRIVATE
 )
 pico_set_boot_stage2(beyondex_usb_speaker slower_boot2)
 
+# For chasing hangs and crashes (crash_trace.h). Don't ship it: its watchdog
+# reboots the speaker whenever the main loop stalls.
+option(BEYONDEX_CRASH_TRACE "Build the developer-only crash trace" OFF)
+if (BEYONDEX_CRASH_TRACE)
+    target_compile_definitions(beyondex_usb_speaker PRIVATE
+            BEYONDEX_CRASH_TRACE=1
+            PICO_PANIC_FUNCTION=trace_panic # record panic messages, e.g. from hard_assert
+    )
+endif()
+
 pico_add_extra_outputs(beyondex_usb_speaker)
 

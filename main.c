@@ -34,6 +34,7 @@
  */
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 
 #include "pico/stdlib.h"
@@ -48,6 +49,10 @@
 #include "tusb.h"
 #include "usb_descriptors.h"
 #include "beyondex_diag.h"
+#include "crash_trace.h"
+#if BEYONDEX_CRASH_TRACE
+#include "hardware/watchdog.h"
+#endif
 
 #include "i2s.h"
 #include "dsp/eq.h"
@@ -187,6 +192,88 @@ static void settings_save(void) {
   restore_interrupts(ints);
 }
 
+//--------------------------------------------------------------------+
+// CRASH TRACE (debug builds only, see crash_trace.h)
+//--------------------------------------------------------------------+
+#if BEYONDEX_CRASH_TRACE
+// Vendor control request: read the previous run's crash trace
+// bmRequestType: 0xC0 (Device-to-host | Vendor | Device)
+#define BEYONDEX_USB_REQ_CRASH_TRACE 0x46
+
+trace_ram_t __uninitialized_ram(trace_ram);
+
+typedef struct __attribute__((packed)) {
+  uint32_t watchdog_reboot; // 1 if the previous run ended in a watchdog reset
+  trace_ram_t prev;
+} trace_report_t;
+
+static trace_report_t trace_report;
+
+void trace_event(uint32_t code) {
+  uint32_t ints = save_and_disable_interrupts();
+  uint32_t i = trace_ram.head % TRACE_EVENTS;
+  trace_ram.events[i].code = code;
+  trace_ram.events[i].time_us = time_us_32();
+  trace_ram.head = i + 1;
+  restore_interrupts(ints);
+}
+
+// First thing in main: the previous run's trace has to be copied out before
+// anything writes to trace_ram.
+static void trace_boot(void) {
+  trace_report.watchdog_reboot = watchdog_caused_reboot() ? 1 : 0;
+  trace_report.prev = trace_ram;
+  memset(&trace_ram, 0, sizeof(trace_ram));
+  trace_ram.magic = TRACE_MAGIC;
+  watchdog_enable(1500, true); // well over a flash erase in settings_save
+}
+
+// Reboot instead of spinning, so the speaker comes back by itself
+void __attribute__((used)) trace_hardfault_capture(uint32_t const *frame) {
+  trace_ram.fault_magic = TRACE_FAULT_MAGIC;
+  trace_ram.fault_lr = frame[5];
+  trace_ram.fault_pc = frame[6];
+  watchdog_reboot(0, 0, 0);
+  while (1) { tight_loop_contents(); }
+}
+
+// There's no room to format the message, so this keeps the format string's
+// address; crash_trace.py looks the text up in the ELF.
+void __attribute__((noreturn)) trace_panic(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  trace_ram.fault_magic = TRACE_PANIC_MAGIC;
+  trace_ram.fault_pc = (uint32_t)fmt;
+  trace_ram.fault_lr = va_arg(ap, uint32_t);
+  va_end(ap);
+  watchdog_reboot(0, 0, 0);
+  while (1) { tight_loop_contents(); }
+}
+
+// Naked, so nothing is pushed before we read the stack pointer. Bit 2 of
+// EXC_RETURN (lr) says whether the fault frame is on MSP or PSP.
+void __attribute__((naked)) isr_hardfault(void) {
+  __asm volatile(
+      "movs r0, #4\n"
+      "mov r1, lr\n"
+      "tst r0, r1\n"
+      "beq 1f\n"
+      "mrs r0, psp\n"
+      "b 2f\n"
+      "1: mrs r0, msp\n"
+      "2: bl trace_hardfault_capture\n");
+}
+#endif
+
+// Log only the first packet after a stream start or PBE write, so audio
+// doesn't flush the event ring
+#if BEYONDEX_CRASH_TRACE
+static volatile bool trace_mark_next_audio;
+#define trace_mark_audio() (trace_mark_next_audio = true)
+#else
+#define trace_mark_audio() ((void)0)
+#endif
+
 static volatile uint8_t g_bootsel_reboot_countdown = 0;
 
 // WebUSB landing page URL descriptor
@@ -202,6 +289,10 @@ static const tusb_desc_webusb_url_t desc_url = {
 /*------------- MAIN -------------*/
 int main(void)
 {
+#if BEYONDEX_CRASH_TRACE
+  trace_boot();
+#endif
+
   //uartの設定よりも前に呼び出す
   i2s_mclk_set_config(pio0, 0, dma_claim_unused_channel(true), false, CLOCK_MODE_LOW_JITTER_OC, MODE_I2S);
   board_init();
@@ -235,9 +326,16 @@ int main(void)
 
   while (1)
   {
+#if BEYONDEX_CRASH_TRACE
+    watchdog_update();
+#endif
+    trace_loc(0x01);
     tud_task(); // TinyUSB device task
+    trace_loc(0x02);
     audio_task();
+    trace_loc(0x03);
     led_blinking_task();
+    trace_loc(0x04);
     bootsel_task();
 #if BEYONDEX_HID_DEBUG
     hid_diag_task();
@@ -252,6 +350,7 @@ int main(void)
 // Invoked when device is mounted
 void tud_mount_cb(void)
 {
+  trace_event(0x06000001);
   blink_interval_ms = BLINK_MOUNTED;
   // Re-arm the SOF callback on every mount: TinyUSB clears its enable state on
   // bus reset, so toggling off→on guarantees the feedback loop runs after a
@@ -263,6 +362,7 @@ void tud_mount_cb(void)
 // Invoked when device is unmounted
 void tud_umount_cb(void)
 {
+  trace_event(0x06000002);
   blink_interval_ms = BLINK_NOT_MOUNTED;
   // Intentionally do NOT clear host_is_windows here. Windows only issues the
   // MS OS 2.0 vendor request the first time it installs the device; on every
@@ -280,12 +380,14 @@ void tud_umount_cb(void)
 void tud_suspend_cb(bool remote_wakeup_en)
 {
   (void)remote_wakeup_en;
+  trace_event(0x06000003);
   blink_interval_ms = BLINK_SUSPENDED;
 }
 
 // Invoked when usb bus is resumed
 void tud_resume_cb(void)
 {
+  trace_event(0x06000004);
   blink_interval_ms = tud_mounted() ? BLINK_MOUNTED : BLINK_NOT_MOUNTED;
 }
 
@@ -347,9 +449,12 @@ static bool tud_audio_clock_set_request(uint8_t rhport, audio_control_request_t 
 
     current_sample_rate = (uint32_t) ((audio_control_cur_4_t const *)buf)->bCur;
     
+    trace_event(0x05000000);
     //サンプリングレート変更
     i2s_mclk_change_clock(current_sample_rate);
+    trace_loc(0x50);
     dsp_init(current_sample_rate);
+    trace_loc(0x51);
 
     TU_LOG1("Clock set current freq: %" PRIu32 "\r\n", current_sample_rate);
 
@@ -494,6 +599,8 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
 bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request, uint8_t *buf)
 {
   audio_control_request_t const *request = (audio_control_request_t const *)p_request;
+  trace_event(0x07000000 | (uint32_t)request->bEntityID << 16 |
+              (uint32_t)request->bControlSelector << 8 | request->bRequest);
 
   if (request->bEntityID == UAC2_ENTITY_SPK_FEATURE_UNIT)
     return tud_audio_feature_unit_set_request(rhport, request, buf);
@@ -511,6 +618,7 @@ bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const 
 
   uint8_t const itf = tu_u16_low(tu_le16toh(p_request->wIndex));
   uint8_t const alt = tu_u16_low(tu_le16toh(p_request->wValue));
+  trace_event(0x04000000 | (uint32_t)itf << 8 | alt);
 
   if (ITF_NUM_AUDIO_STREAMING_SPK == itf && alt == 0)
       blink_interval_ms = BLINK_MOUNTED;
@@ -531,6 +639,7 @@ static inline int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi)
 void tud_sof_cb(uint32_t frame_count)
 {
   (void)frame_count;
+  trace_loc(0x20);
 
   sof_calls++;
 
@@ -596,6 +705,7 @@ void tud_sof_cb(uint32_t frame_count)
   sof_updates++;
 
   feedback = (uint32_t)fb_q16;
+  trace_loc(0x21);
 }
 
 bool tud_audio_feedback_format_correction_cb(uint8_t func_id)
@@ -612,6 +722,8 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const * p_reque
   (void)rhport;
   uint8_t const itf = tu_u16_low(tu_le16toh(p_request->wIndex));
   uint8_t const alt = tu_u16_low(tu_le16toh(p_request->wValue));
+  trace_event(0x03000000 | (uint32_t)itf << 8 | alt);
+  trace_mark_audio();
 
   spk_streaming_active = ITF_NUM_AUDIO_STREAMING_SPK == itf && alt != 0;
 
@@ -668,6 +780,12 @@ void audio_task(void)
 {
   if (spk_data_size)
   {
+#if BEYONDEX_CRASH_TRACE
+    if (trace_mark_next_audio) {
+      trace_mark_next_audio = false;
+      trace_event(0x08000000 | (uint32_t)current_resolution << 16 | (uint32_t)spk_data_size);
+    }
+#endif
     eq_process(spk_buf, spk_data_size, current_resolution);
     spk_data_size = 0;
   }
@@ -692,6 +810,8 @@ void led_blinking_task(void)
 // Invoked when received a control request with VENDOR type.
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request)
 {
+  trace_event(0x01000000 | (uint32_t)request->bmRequestType << 16 | (uint32_t)request->bRequest << 8 | stage);
+  trace_loc(0x30);
 #ifdef PBE_ENABLE
   static pbe_params_t pbe_params_rx; // TinyUSB fills it after SETUP returns
 
@@ -702,7 +822,10 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
       request->bRequest == BEYONDEX_USB_REQ_PBE_PARAMS &&
       request->bmRequestType_bit.direction == TUSB_DIR_OUT)
   {
-    return pbe_set_params(&pbe_params_rx);
+    bool ok = pbe_set_params(&pbe_params_rx);
+    trace_event(0x02000000 | ok);
+    trace_mark_audio();
+    return ok;
   }
 #endif
 
@@ -770,6 +893,16 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_requ
 #endif
       return false;
 
+#if BEYONDEX_CRASH_TRACE
+    // ---- Crash trace of the previous run ----
+    case BEYONDEX_USB_REQ_CRASH_TRACE:
+      if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE &&
+          request->bmRequestType_bit.direction == TUSB_DIR_IN &&
+          request->wLength == sizeof(trace_report))
+        return tud_control_xfer(rhport, request, &trace_report, sizeof(trace_report));
+      return false;
+#endif
+
     // ---- Audio diagnostics ----
     case BEYONDEX_USB_REQ_AUDIO_DIAG:
       if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_DEVICE &&
@@ -835,6 +968,9 @@ static void reboot_to_bootsel(void)
   // Arguments:
   // - gpio_pin_mask: which GPIOs to monitor for USB activity (0 = default behaviour)
   // - disable_interface_mask: which boot interfaces to disable (0 = none)
+#if BEYONDEX_CRASH_TRACE
+  watchdog_disable(); // or it could reset the board out of the bootloader
+#endif
   reset_usb_boot(0u, 0u);
   while (1) { tight_loop_contents(); }
 }

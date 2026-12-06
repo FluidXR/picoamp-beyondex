@@ -9,6 +9,7 @@
 #include "vol.h"
 #include "i2s.h"
 #include "pbe-dsp.h"
+#include "../crash_trace.h"
 
 // dsp audio buffers
 dspfx buf0[192];
@@ -169,11 +170,16 @@ static bool pbe_set_params(const pbe_params_t *p) {
     if (retune) {
         // Each setter recomputes the gain taps from the other settings' current
         // values, so a half-applied change could overflow them. Mute until done.
+        trace_loc(0x31);
         PbeDsp_SetGain(&pbe_dsp, PBE_GAIN_OFF_DB);
+        trace_loc(0x32);
         PbeDsp_SetSpeakerCutoff(&pbe_dsp, p->speaker_cutoff_hz);
+        trace_loc(0x33);
         PbeDsp_SetBandPassHighCutoff(&pbe_dsp, p->bandpass_high_hz);
     }
+    trace_loc(0x34);
     if (retune || regain) PbeDsp_SetGain(&pbe_dsp, p->gain_db);
+    trace_loc(0x35);
     return true;
 }
 #endif
@@ -188,6 +194,7 @@ static bool pbe_set_params(const pbe_params_t *p) {
  * @return false Failure (buffer full)
  */
 static void __not_in_flash_func(eq_process)(uint8_t* buffer, int sample, uint8_t resolution) {
+    trace_loc(0x10);
 #ifdef BASS_ENABLE
     uint64_t now_time = time_us_64();
 #endif
@@ -269,10 +276,12 @@ static void __not_in_flash_func(eq_process)(uint8_t* buffer, int sample, uint8_t
 
     // Before the EQ, so the harmonics get the same speaker correction as the
     // rest. buf0 is already Q2.30, the library's format.
+    trace_loc(0x11);
 #ifdef PBE_ENABLE
     if (!pbe_params.bypass)
         PbeDsp_ProcessBlock(&pbe_dsp, buf0, buf0, count);
 #endif
+    trace_loc(0x12);
 
     // main filters
 #ifdef EQ_ENABLE
@@ -414,8 +423,10 @@ static void __not_in_flash_func(eq_process)(uint8_t* buffer, int sample, uint8_t
         out_buf[i] = buf0[i] << HEADROOM;
 
     // output to i2s
+    trace_loc(0x14);
     if (current_vol_l != 0 || current_vol_r != 0)
         i2s_enqueue((uint8_t *)out_buf, count * 8, 32);
+    trace_loc(0x15);
 
         // Advance to next chunk
         in_ptr += chunk_bytes;
